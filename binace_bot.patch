@@ -1,0 +1,824 @@
+--- a/binance_bot.py
++++ b/binance_bot.py
+@@ -86,6 +86,8 @@
+     resample_ohlcv_from_5m,
+     resolve_engine_b_cooldown_sec,
+     resolve_futures_perp_symbol,
++    rolling_autocorr_lag1_1d,
++    rolling_corr_pair_1d,
+     rolling_max_incl_1d,
+     rolling_median_1d,
+     rolling_min_incl_1d,
+@@ -143,6 +145,8 @@
+     rolling_sum_1d = staticmethod(rolling_sum_1d)
+     rolling_max_incl_1d = staticmethod(rolling_max_incl_1d)
+     rolling_min_incl_1d = staticmethod(rolling_min_incl_1d)
++    rolling_autocorr_lag1_1d = staticmethod(rolling_autocorr_lag1_1d)
+     rolling_skew_1d = staticmethod(rolling_skew_1d)
++    rolling_corr_pair_1d = staticmethod(rolling_corr_pair_1d)
+     resample_ohlcv_from_5m = staticmethod(resample_ohlcv_from_5m)
+     evaluate_btc_1h_series = staticmethod(evaluate_btc_1h_series)
+     evaluate_pair_1h_dual_series = staticmethod(evaluate_pair_1h_dual_series)
+@@ -228,6 +232,7 @@
+         # Инфраструктура сопровождения позиций через WebSocket @bookTicker
+         self._exit_1h_cache = {}
+         self._t1_vwap_5m_last_checked_ts = {}
++        self._last_eval_5m_ot = {}
+         self._btc_5m_cache = None  # (last_ot_ms, dict)
+         self._exit_1h_refreshing = set()
+         self._ws_positions = {}
+@@ -317,22 +322,27 @@
+         cur_ema20_1h = float(ema20_arr[-1]) if np.isfinite(ema20_arr[-1]) else 0.0
+         last_1h_open_ms = int(k1h["open_times"][-1])
+ 
+-        last_o = float(k1h["opens"][-1])
+-        last_h = float(k1h["highs"][-1])
+-        last_l = float(k1h["lows"][-1])
+-        last_c = float(k1h["closes"][-1])
+-        last_uw = (last_h - max(last_o, last_c)) / max(last_h - last_l, 1e-12)
+-        last_vr = float(k1h["volume"][-1]) / max(float(med_vol48_arr[-1]), 1e-12)
+-        last_bar_is_climax = bool(
+-            last_uw >= float(cfg.get("B_CLIMAX_UPPER_WICK", 0.45))
+-            or (last_c < last_o and last_vr >= float(cfg.get("B_CLIMAX_BEAR_VOL_RATIO", 2.00)))
++        opens_1h = np.asarray(k1h["opens"], dtype=np.float64)
++        highs_1h = np.asarray(k1h["highs"], dtype=np.float64)
++        lows_1h = np.asarray(k1h["lows"], dtype=np.float64)
++        closes_1h = np.asarray(k1h["closes"], dtype=np.float64)
++        vols_1h = np.asarray(k1h["volume"], dtype=np.float64)
++        uw_arr = (highs_1h - np.maximum(opens_1h, closes_1h)) / np.maximum(highs_1h - lows_1h, 1e-12)
++        vr_arr = vols_1h / np.maximum(med_vol48_arr, 1e-12)
++        climax_arr = (
++            (uw_arr >= float(cfg.get("B_CLIMAX_UPPER_WICK", 0.45)))
++            | ((closes_1h < opens_1h) & (vr_arr >= float(cfg.get("B_CLIMAX_BEAR_VOL_RATIO", 2.00))))
+         )
++        last_bar_is_climax = bool(climax_arr[-1]) if len(climax_arr) > 0 else False
++
+         return {
+             "cur_atr_1h": cur_atr_1h,
+             "cur_ema20_1h": cur_ema20_1h,
+             "last_1h_open_ms": last_1h_open_ms,
+             "last_bar_is_climax": last_bar_is_climax,
+             "open_times": k1h["open_times"],
+             "atr1h_arr": atr1h_arr,
++            "ema20_arr": ema20_arr,
++            "climax_arr": climax_arr,
+             "fetched_ts": time.time(),
+         }
+ 
+@@ -391,7 +401,12 @@
+         pair_u = str(pair).upper()
+         req_n = max(16, int(limit))
+         if hasattr(self.gateway, "fetch_closed_5m_klines"):
+-            return self.gateway.fetch_closed_5m_klines(pair_u, limit=req_n)
++            k5_gw = self.gateway.fetch_closed_5m_klines(pair_u, limit=req_n)
++            if k5_gw is not None and "opens" not in k5_gw and "closes" in k5_gw and len(k5_gw["closes"]) > 0:
++                c_arr = np.asarray(k5_gw["closes"], dtype=np.float64)
++                k5_gw = dict(k5_gw)
++                k5_gw["opens"] = np.concatenate(([c_arr[0]], c_arr[:-1]))
++            return k5_gw
+         client = getattr(self.gateway, "spot", None) or getattr(self.gateway, "client", None) or spot
+         if client is None:
+             return None
+@@ -410,19 +425,58 @@
+                 continue
+             ot = int(row[0])
+             if ot + 300_000 <= now_ms - 1000:
+-                rows.append((ot, float(row[2]), float(row[3]), float(row[4]), float(row[5]), float(row[7])))
++                rows.append((ot, float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5]), float(row[7])))
+         if not rows:
+             return None
+         rows.sort(key=lambda x: x[0])
+         dedup = {}
+-        for ot, hi, lo, cl, vol, qvol in rows:
+-            dedup[ot] = (hi, lo, cl, vol, qvol)
++        for ot, op, hi, lo, cl, vol, qvol in rows:
++            dedup[ot] = (op, hi, lo, cl, vol, qvol)
+         ots = sorted(dedup.keys())[-req_n:]
+         return {
+             "open_times": np.array(ots, dtype=np.int64),
+-            "highs": np.array([dedup[t][0] for t in ots], dtype=np.float64),
+-            "lows": np.array([dedup[t][1] for t in ots], dtype=np.float64),
+-            "closes": np.array([dedup[t][2] for t in ots], dtype=np.float64),
+-            "volume": np.array([dedup[t][3] for t in ots], dtype=np.float64),
+-            "quote_vol": np.array([dedup[t][4] for t in ots], dtype=np.float64),
++            "opens": np.array([dedup[t][0] for t in ots], dtype=np.float64),
++            "highs": np.array([dedup[t][1] for t in ots], dtype=np.float64),
++            "lows": np.array([dedup[t][2] for t in ots], dtype=np.float64),
++            "closes": np.array([dedup[t][3] for t in ots], dtype=np.float64),
++            "volume": np.array([dedup[t][4] for t in ots], dtype=np.float64),
++            "quote_vol": np.array([dedup[t][5] for t in ots], dtype=np.float64),
++        }
++
++    def _fetch_closed_interval_klines(self, pair, interval, interval_ms, expected_1h_open_ms, limit=80):
++        """Загружает строго закрытые свечи произвольного ТФ (15m/30m) до закрытия сигнального часа."""
++        pair_u = str(pair).upper()
++        req_n = max(16, int(limit))
++        tf_ms = int(interval_ms)
++        max_close_ms = min(int(time.time() * 1000) - 1000, int(expected_1h_open_ms) + 3_600_000)
++        if hasattr(self.gateway, "fetch_closed_1h_klines"):
++            try:
++                k_gw = self.gateway.fetch_closed_1h_klines(pair_u, interval=interval, limit=req_n + 4)
++                if k_gw is not None and len(k_gw.get("open_times", ())) > 0:
++                    ot = np.asarray(k_gw["open_times"], dtype=np.int64)
++                    mask = (ot + tf_ms) <= max_close_ms
++                    if np.any(mask):
++                        return {
++                            "open_times": ot[mask][-req_n:],
++                            "closes": np.asarray(k_gw["closes"], dtype=np.float64)[mask][-req_n:],
++                        }
++            except TypeError:
++                pass
++        client = getattr(self.gateway, "spot", None) or getattr(self.gateway, "client", None) or spot
++        if client is None:
++            return None
++        try:
++            raw = client.klines(symbol=pair_u, interval=interval, limit=req_n + 4)
++        except Exception as exc:
++            mlog.debug("%-15s Skip %s klines fetch: %s", pair_u, interval, exc)
++            return None
++        if not raw:
++            return None
++        dedup = {}
++        for row in raw:
++            if not isinstance(row, (list, tuple)) or len(row) < 5:
++                continue
++            ot = int(row[0])
++            if ot + tf_ms <= max_close_ms:
++                dedup[ot] = float(row[4])
++        if not dedup:
++            return None
++        ots = sorted(dedup.keys())[-req_n:]
++        return {
++            "open_times": np.array(ots, dtype=np.int64),
++            "closes": np.array([dedup[t] for t in ots], dtype=np.float64),
+         }
+ 
+     def _fetch_signal_closed_5m_klines(self, pair, expected_1h_open_ms, limit=76):
+@@ -470,6 +524,7 @@
+             "be_locked": False,
+             "trail_active": False,
+             "climax_armed": False,
++            "last_eval_5m_ot": 0,
+         }
+         return self.store.upsert_trade_meta(pair_u, meta)
+ 
+@@ -504,136 +559,240 @@
+         state_trail = bool(meta.get("trail_active", False))
+         state_climax = bool(meta.get("climax_armed", False))
+ 
+-        hold_hours = max(0.0, (time.time() - eff_buy_ts) / 3600.0)
+-
+-        if engine == "B":
+-            post_entry_bar = (last_1h_open_ms > entry_1h_ms) if entry_1h_ms > 0 else (hold_hours >= 1.0)
+-            sell_signal, exit_code, exit_details, _, new_stop, new_peak, new_be, new_trail, new_climax = evaluate_position_exit_b_step(
+-                entry_price=float(b_price),
+-                current_bid=float(bid_price),
+-                entry_atr_1h=entry_atr_1h,
+-                cur_atr_1h=cur_atr_1h,
+-                hold_hours=hold_hours,
+-                state_stop_price=state_stop,
+-                state_peak_price=prev_max_price,
+-                state_be_locked=state_be,
+-                state_trail_active=state_trail,
+-                fee_pct=float(FEE),
+-                slip_in=0.0008,
+-                bar_open=float(bid_price),
+-                bar_low=float(bid_price),
+-                bar_high=float(bid_price),
+-                cfg=cfg,
+-                is_climax_1h=bool(post_entry_bar and last_bar_is_climax),
+-                state_climax_armed=state_climax,
+-                return_climax=True,
+-            )
+-            merged = self.store.merge_trade_meta_tick(
+-                pair_u,
+-                new_stop=new_stop,
+-                new_peak=max(new_peak, max_price),
+-                new_min=min_price,
+-                new_be=new_be,
+-                new_trail=new_trail,
+-                new_climax=new_climax,
+-                from_ws=from_ws,
+-                save_interval_sec=save_interval,
+-            )
+-        else:
+-            sell_signal, exit_code, exit_details, _, new_stop, new_peak, new_be = evaluate_position_exit_a_step(
+-                entry_price=float(b_price),
+-                current_bid=float(bid_price),
+-                entry_atr_1h=entry_atr_1h,
+-                ema20_1h_closed=cur_ema20_1h,
+-                hold_hours=hold_hours,
+-                state_stop_price=state_stop,
+-                state_peak_price=prev_max_price,
+-                state_be_locked=state_be,
+-                fee_pct=float(FEE),
+-                slip_in=0.0008,
+-                bar_open=float(bid_price),
+-                bar_low=float(bid_price),
+-                bar_high=float(bid_price),
+-                cfg=cfg,
+-            )
+-            a_be_exact = float(b_price) * (1.0 + float(FEE) / 100.0 + 2.0 * 0.0008)
+-            a_be_floor = a_be_exact + max(0.0, float(cfg.get("A_LATE_BE_FLOOR_R", 0.15))) * float(cfg["SL_ATR_1H_MULT"]) * entry_atr_1h
+-            new_a_trail = bool(
+-                state_trail
+-                or (
+-                    bool(new_be)
+-                    and bool(cfg.get("A_POST_BE_TRAIL_ENABLE", True))
+-                    and float(new_stop) > a_be_floor + 1e-12
+-                )
+-            )
+-            merged = self.store.merge_trade_meta_tick(
+-                pair_u,
+-                new_stop=new_stop,
+-                new_peak=max(new_peak, max_price),
+-                new_min=min_price,
+-                new_be=new_be,
+-                new_trail=new_a_trail,
+-                from_ws=from_ws,
+-                save_interval_sec=save_interval,
+-            )
+-
+-        final_meta = merged["meta"] if merged else meta
+-        eff_peak_px = max(float(final_meta["max_price"]), max_price)
+-        if (
+-            engine == "B"
+-            and not sell_signal
+-            and not from_ws
+-            and bool(cfg.get("B_T1_VWAP_ENABLE", True))
+-            and hold_hours >= float(cfg.get("B_T1_VWAP_OBS_HOURS", 0.166)) - 1e-9
+-        ):
+-            sl_mult_b = float(cfg.get("B_SL_ATR_1H_MULT", 2.30))
+-            unit_risk_pct = max(100.0 * sl_mult_b * entry_atr_1h / max(float(b_price), 1e-12), float(FEE) * 1.5)
+-            fric_pct = float(FEE) + 200.0 * 0.0008
+-            cur_net_est = 100.0 * (float(bid_price) - float(b_price)) / max(float(b_price), 1e-12) - fric_pct
+-            mfe_r_est = max(0.0, 100.0 * (eff_peak_px - float(b_price)) / max(float(b_price), 1e-12) - fric_pct) / max(unit_risk_pct, 1e-8)
+-            if cur_net_est > 0.0 and mfe_r_est >= float(cfg.get("B_T1_VWAP_MIN_MFE_R", 4.00)):
+-                t1_win = int(cfg.get("B_T1_VWAP_WIN_5M", 24))
+-                t1_atr_p = int(cfg.get("B_T1_VWAP_ATR_PERIOD", 14))
+-                req_5m = max(96, t1_win + t1_atr_p + 24)
+-                k5 = self._fetch_closed_5m_klines(pair_u, limit=req_5m)
+-                if k5 is not None and len(k5["closes"]) >= max(t1_win + 1, t1_atr_p + 1) and "lows" in k5 and "volume" in k5 and "quote_vol" in k5:
+-                    last_5m_ot = int(k5["open_times"][-1])
++        sell_signal = False
++        exit_code = ""
++        exit_details = ""
++        merged = None
++        hold_hours = max(0.0, (time.time() - eff_buy_ts) / 3600.0)
++
++        if not from_ws:
++            # Паритет с _simulate_window_dual_from_prepared: оценка выходов строго по закрытым 5m-свечам
++            eff_buy_ms = int(round(eff_buy_ts * 1000.0))
++            entry_end_ms = max(eff_buy_ms, int(entry_1h_ms) + 3_600_000 if entry_1h_ms > 0 else 0)
++            with self.state_lock:
++                mem_last_ot = int(self._last_eval_5m_ot.get(pair_u, 0) or 0)
++            last_eval_5m_ot = max(int(meta.get("last_eval_5m_ot", 0) or 0), mem_last_ot)
++
++            now_ms = int(time.time() * 1000)
++            ref_from_ms = last_eval_5m_ot if last_eval_5m_ot > 0 else entry_end_ms
++            unprocessed_est = max(4, int((now_ms - ref_from_ms) // 300_000) + 4)
++            t1_win = int(cfg.get("B_T1_VWAP_WIN_5M", 24))
++            t1_atr_p = int(cfg.get("B_T1_VWAP_ATR_PERIOD", 14))
++            hilb_w = int(cfg.get("B_BRUSS_5M_HILB_W", 16))
++            ind_pad = max(96, t1_win + t1_atr_p + 24, hilb_w + 16)
++            req_5m = min(1000, unprocessed_est + ind_pad)
++
++            k5 = self._fetch_closed_5m_klines(pair_u, limit=req_5m)
++            new_idxs = np.empty(0, dtype=np.int64)
++            ots_5m = np.empty(0, dtype=np.int64)
++            if k5 is not None and len(k5.get("open_times", ())) > 0:
++                ots_5m = np.asarray(k5["open_times"], dtype=np.int64)
++                new_mask = ((ots_5m + 300_000) > entry_end_ms) & (ots_5m > last_eval_5m_ot)
++                new_idxs = np.flatnonzero(new_mask)
++
++            cur_stop = state_stop
++            cur_peak = prev_max_price
++            cur_min = float(meta.get("min_price", b_price))
++            cur_be = state_be
++            cur_trail = state_trail
++            cur_climax = state_climax
++
++            if len(new_idxs) > 0:
++                rs24_arr = None
++                vw24_arr = None
++                if (
++                    engine == "B"
++                    and bool(cfg.get("B_T1_VWAP_ENABLE", True))
++                    and len(k5["closes"]) >= max(t1_win + 1, t1_atr_p + 1)
++                    and "lows" in k5
++                    and "volume" in k5
++                    and "quote_vol" in k5
++                ):
++                    last_5m_ot = int(ots_5m[-1])
+                     with self.state_lock:
+-                        prev_chk_ot = int(self._t1_vwap_5m_last_checked_ts.get(pair_u, 0))
+-                    if last_5m_ot > prev_chk_ot and (last_5m_ot + 300_000) > int(eff_buy_ts * 1000.0):
+-                        with self.state_lock:
+-                            self._t1_vwap_5m_last_checked_ts[pair_u] = last_5m_ot
+-                            btc_cached = self._btc_5m_cache
+-                        if btc_cached is not None and int(btc_cached[0]) >= last_5m_ot:
+-                            btc_k5 = btc_cached[1]
+-                        else:
+-                            btc_k5 = self._fetch_closed_5m_klines("BTCUSDT", limit=req_5m)
+-                            if btc_k5 is not None and len(btc_k5["open_times"]) > 0:
+-                                with self.state_lock:
+-                                    self._btc_5m_cache = (int(btc_k5["open_times"][-1]), btc_k5)
+-                        if btc_k5 is not None and len(btc_k5["closes"]) > 1:
+-                            rs24_arr, vw24_arr = compute_t1_vwap_5m_series(
+-                                k5["open_times"], k5["highs"], k5["lows"], k5["closes"],
+-                                k5["volume"], k5["quote_vol"],
+-                                btc_k5["open_times"], btc_k5["closes"],
+-                                win_n=t1_win, atr_period=t1_atr_p,
++                        btc_cached = self._btc_5m_cache
++                    if (
++                        btc_cached is not None
++                        and int(btc_cached[0]) >= last_5m_ot
++                        and len(btc_cached[1].get("closes", ())) >= len(k5["closes"])
++                    ):
++                        btc_k5 = btc_cached[1]
++                    else:
++                        btc_k5 = self._fetch_closed_5m_klines("BTCUSDT", limit=req_5m)
++                        if btc_k5 is not None and len(btc_k5.get("open_times", ())) > 0:
++                            with self.state_lock:
++                                self._btc_5m_cache = (int(btc_k5["open_times"][-1]), btc_k5)
++                    if btc_k5 is not None and len(btc_k5.get("closes", ())) > 1:
++                        rs24_arr, vw24_arr = compute_t1_vwap_5m_series(
++                            k5["open_times"], k5["highs"], k5["lows"], k5["closes"],
++                            k5["volume"], k5["quote_vol"],
++                            btc_k5["open_times"], btc_k5["closes"],
++                            win_n=t1_win, atr_period=t1_atr_p,
++                        )
++
++                ot_1h_arr = ctx_1h.get("open_times")
++                ema20_1h_arr = ctx_1h.get("ema20_arr")
++                climax_1h_arr = ctx_1h.get("climax_arr")
++
++                for idx in new_idxs:
++                    ot = int(ots_5m[idx])
++                    bar_close_ms = ot + 300_000
++                    bar_hold_hours = round(max(0.0, (bar_close_ms - eff_buy_ms) / 3_600_000.0), 6)
++                    hold_hours = bar_hold_hours
++                    b_open = float(k5["opens"][idx])
++                    b_high = float(k5["highs"][idx])
++                    b_low = float(k5["lows"][idx])
++                    b_close = float(k5["closes"][idx])
++                    cur_min = min(cur_min, b_low)
++
++                    closed_1h_ot = ((bar_close_ms // 3_600_000) - 1) * 3_600_000
++                    if ot_1h_arr is not None and len(ot_1h_arr) > 0:
++                        pos_1h = np.flatnonzero(ot_1h_arr <= closed_1h_ot)
++                        if len(pos_1h) > 0:
++                            idx_1h = int(pos_1h[-1])
++                            bar_ema20_1h = (
++                                float(ema20_1h_arr[idx_1h])
++                                if (ema20_1h_arr is not None and np.isfinite(ema20_1h_arr[idx_1h]))
++                                else cur_ema20_1h
+                             )
++                            bar_is_climax_1h = bool(climax_1h_arr[idx_1h]) if climax_1h_arr is not None else last_bar_is_climax
++                        else:
++                            bar_ema20_1h = cur_ema20_1h
++                            bar_is_climax_1h = last_bar_is_climax
++                    else:
++                        bar_ema20_1h = cur_ema20_1h
++                        bar_is_climax_1h = last_bar_is_climax
++
++                    if engine == "B":
++                        post_entry_bar = (closed_1h_ot > entry_1h_ms) if entry_1h_ms > 0 else (bar_hold_hours >= 1.0)
++                        sell_signal, exit_code, exit_details, _, cur_stop, cur_peak, cur_be, cur_trail, cur_climax = evaluate_position_exit_b_step(
++                            entry_price=float(b_price),
++                            current_bid=b_close,
++                            entry_atr_1h=entry_atr_1h,
++                            cur_atr_1h=cur_atr_1h,
++                            hold_hours=bar_hold_hours,
++                            state_stop_price=cur_stop,
++                            state_peak_price=cur_peak,
++                            state_be_locked=cur_be,
++                            state_trail_active=cur_trail,
++                            fee_pct=float(FEE),
++                            slip_in=0.0008,
++                            bar_open=b_open,
++                            bar_low=b_low,
++                            bar_high=b_high,
++                            cfg=cfg,
++                            is_climax_1h=bool(post_entry_bar and bar_is_climax_1h),
++                            state_climax_armed=cur_climax,
++                            return_climax=True,
++                        )
++                        if not sell_signal and rs24_arr is not None and vw24_arr is not None:
+                             t1_hit, t1_rs24, t1_vwz, t1_mfe_r = evaluate_b_t1_vwap_5m_exit(
+                                 entry_price=float(b_price),
+-                                cur_peak=max(eff_peak_px, float(k5["highs"][-1])),
+-                                bar_close_5m=float(k5["closes"][-1]),
++                                cur_peak=cur_peak,
++                                bar_close_5m=b_close,
+                                 entry_atr_1h=entry_atr_1h,
+-                                hold_hours=hold_hours,
+-                                rs_btc_24_atr=rs24_arr[-1],
+-                                vwap_24_z=vw24_arr[-1],
++                                hold_hours=bar_hold_hours,
++                                rs_btc_24_atr=rs24_arr[idx],
++                                vwap_24_z=vw24_arr[idx],
+                                 fee_pct=float(FEE),
+                                 slip_in=0.0008,
+                                 cfg=cfg,
+                             )
+                             if t1_hit:
+                                 sell_signal = True
+                                 exit_code = "B_T1_BLOWOFF"
+                                 exit_details = (
+                                     f"RS24={t1_rs24:.2f}>={float(cfg.get('B_T1_VWAP_RS_BTC_24_MIN', 5.80)):.1f} "
+                                     f"VWAPz={t1_vwz:.2f}>={float(cfg.get('B_T1_VWAP_24_Z_MIN', 3.00)):.1f} MFE={t1_mfe_r:.2f}R"
+                                 )
++                        if not sell_signal and bool(cfg.get("B_BRUSS_5M_ENABLE", False)):
++                            bruss_hit, bruss_fr, bruss_mfe = evaluate_b_bruss_5m_exit(
++                                entry_price=float(b_price),
++                                cur_peak=cur_peak,
++                                bar_close_5m=b_close,
++                                bar_high_5m=b_high,
++                                closes_5m_window=k5["closes"][: idx + 1],
++                                entry_atr_1h=entry_atr_1h,
++                                hold_hours=bar_hold_hours,
++                                fee_pct=float(FEE),
++                                slip_in=0.0008,
++                                cfg=cfg,
++                            )
++                            if bruss_hit:
++                                sell_signal = True
++                                exit_code = "B_BRUSS_5M"
++                                exit_details = (
++                                    f"HilbFreq={bruss_fr:.2f}>={float(cfg.get('B_BRUSS_5M_FREQ_RATIO', 1.50)):.2f} "
++                                    f"MFE={bruss_mfe:.2f}R"
++                                )
++                    else:
++                        sell_signal, exit_code, exit_details, _, cur_stop, cur_peak, cur_be = evaluate_position_exit_a_step(
++                            entry_price=float(b_price),
++                            current_bid=b_close,
++                            entry_atr_1h=entry_atr_1h,
++                            ema20_1h_closed=bar_ema20_1h,
++                            hold_hours=bar_hold_hours,
++                            state_stop_price=cur_stop,
++                            state_peak_price=cur_peak,
++                            state_be_locked=cur_be,
++                            fee_pct=float(FEE),
++                            slip_in=0.0008,
++                            bar_open=b_open,
++                            bar_low=b_low,
++                            bar_high=b_high,
++                            cfg=cfg,
++                        )
++                        a_be_exact = float(b_price) * (1.0 + float(FEE) / 100.0 + 2.0 * 0.0008)
++                        a_be_floor = a_be_exact + max(0.0, float(cfg.get("A_LATE_BE_FLOOR_R", 0.15))) * float(cfg["SL_ATR_1H_MULT"]) * entry_atr_1h
++                        cur_trail = bool(
++                            cur_trail
++                            or (
++                                bool(cur_be)
++                                and bool(cfg.get("A_POST_BE_TRAIL_ENABLE", True))
++                                and float(cur_stop) > a_be_floor + 1e-12
++                            )
++                        )
++
++                    last_eval_5m_ot = ot
++                    if sell_signal:
++                        break
++
++                merged = self.store.merge_trade_meta_tick(
++                    pair_u,
++                    new_stop=cur_stop,
++                    new_peak=cur_peak,
++                    new_min=cur_min,
++                    new_be=cur_be,
++                    new_trail=cur_trail,
++                    new_climax=cur_climax,
++                    from_ws=False,
++                    save_interval_sec=save_interval,
++                )
++                with self.state_lock:
++                    self._last_eval_5m_ot[pair_u] = int(last_eval_5m_ot)
++                meta_to_save = dict(merged["meta"] if (merged and merged.get("meta")) else meta)
++                meta_to_save["stop_price"] = float(cur_stop)
++                meta_to_save["max_price"] = float(cur_peak)
++                meta_to_save["min_price"] = float(cur_min)
++                meta_to_save["be_locked"] = bool(cur_be)
++                meta_to_save["trail_active"] = bool(cur_trail)
++                meta_to_save["climax_armed"] = bool(cur_climax)
++                meta_to_save["last_eval_5m_ot"] = int(last_eval_5m_ot)
++                self.store.upsert_trade_meta(pair_u, meta_to_save)
++                final_meta = meta_to_save
++            else:
++                final_meta = meta
++
++            eff_peak_px = float(final_meta.get("max_price", prev_max_price))
++            eff_min_px = float(final_meta.get("min_price", min_price))
++        else:
++            if engine == "B":
++                post_entry_bar = (last_1h_open_ms > entry_1h_ms) if entry_1h_ms > 0 else (hold_hours >= 1.0)
++                sell_signal, exit_code, exit_details, _, new_stop, new_peak, new_be, new_trail, new_climax = evaluate_position_exit_b_step(
++                    entry_price=float(b_price),
++                    current_bid=float(bid_price),
++                    entry_atr_1h=entry_atr_1h,
++                    cur_atr_1h=cur_atr_1h,
++                    hold_hours=hold_hours,
++                    state_stop_price=state_stop,
++                    state_peak_price=prev_max_price,
++                    state_be_locked=state_be,
++                    state_trail_active=state_trail,
++                    fee_pct=float(FEE),
++                    slip_in=0.0008,
++                    bar_open=float(bid_price),
++                    bar_low=float(bid_price),
++                    bar_high=float(bid_price),
++                    cfg=cfg,
++                    is_climax_1h=bool(post_entry_bar and last_bar_is_climax),
++                    state_climax_armed=state_climax,
++                    return_climax=True,
++                )
++                merged = self.store.merge_trade_meta_tick(
++                    pair_u,
++                    new_stop=new_stop,
++                    new_peak=max(new_peak, max_price),
++                    new_min=min_price,
++                    new_be=new_be,
++                    new_trail=new_trail,
++                    new_climax=new_climax,
++                    from_ws=True,
++                    save_interval_sec=save_interval,
++                )
++            else:
++                sell_signal, exit_code, exit_details, _, new_stop, new_peak, new_be = evaluate_position_exit_a_step(
++                    entry_price=float(b_price),
++                    current_bid=float(bid_price),
++                    entry_atr_1h=entry_atr_1h,
++                    ema20_1h_closed=cur_ema20_1h,
++                    hold_hours=hold_hours,
++                    state_stop_price=state_stop,
++                    state_peak_price=prev_max_price,
++                    state_be_locked=state_be,
++                    fee_pct=float(FEE),
++                    slip_in=0.0008,
++                    bar_open=float(bid_price),
++                    bar_low=float(bid_price),
++                    bar_high=float(bid_price),
++                    cfg=cfg,
++                )
++                a_be_exact = float(b_price) * (1.0 + float(FEE) / 100.0 + 2.0 * 0.0008)
++                a_be_floor = a_be_exact + max(0.0, float(cfg.get("A_LATE_BE_FLOOR_R", 0.15))) * float(cfg["SL_ATR_1H_MULT"]) * entry_atr_1h
++                new_a_trail = bool(
++                    state_trail
++                    or (
++                        bool(new_be)
++                        and bool(cfg.get("A_POST_BE_TRAIL_ENABLE", True))
++                        and float(new_stop) > a_be_floor + 1e-12
++                    )
++                )
++                merged = self.store.merge_trade_meta_tick(
++                    pair_u,
++                    new_stop=new_stop,
++                    new_peak=max(new_peak, max_price),
++                    new_min=min_price,
++                    new_be=new_be,
++                    new_trail=new_a_trail,
++                    from_ws=True,
++                    save_interval_sec=save_interval,
++                )
++
++            final_meta = merged["meta"] if merged else meta
++            eff_peak_px = max(float(final_meta["max_price"]), max_price)
++            eff_min_px = min(float(final_meta["min_price"]), min_price)
+ 
+         p_hi = 100.0 * (eff_peak_px / b_price - 1.0) - float(FEE)
+-        p_lo = 100.0 * (min(float(final_meta["min_price"]), min_price) / b_price - 1.0) - float(FEE)
++        p_lo = 100.0 * (eff_min_px / b_price - 1.0) - float(FEE)
+ 
+         if log_status:
+             if engine == "B":
+@@ -743,6 +902,7 @@
+                     self._exit_1h_cache.pop(stale_sym, None)
+                     self._ws_last_eval_ts.pop(stale_sym, None)
+                     self._t1_vwap_5m_last_checked_ts.pop(stale_sym, None)
++                    self._last_eval_5m_ot.pop(stale_sym, None)
+ 
+         self._push_ws_subscriptions_from_map()
+ 
+@@ -845,6 +1005,7 @@
+                 with self.state_lock:
+                     self._ws_positions.pop(orig_u, None)
+                     self._t1_vwap_5m_last_checked_ts.pop(orig_u, None)
++                    self._last_eval_5m_ot.pop(orig_u, None)
+                 self._push_ws_subscriptions_from_map()
+                 self._ws_wake_event.set()
+                 return "REMOVED"
+@@ -887,6 +1048,7 @@
+                     with self.state_lock:
+                         self._ws_positions.pop(orig_u, None)
+                         self._t1_vwap_5m_last_checked_ts.pop(orig_u, None)
++                        self._last_eval_5m_ot.pop(orig_u, None)
+                     self._push_ws_subscriptions_from_map()
+                     self._ws_wake_event.set()
+                     return "REMOVED"
+@@ -915,6 +1077,7 @@
+                 else eff_price_change
+             )
+ 
++            cooldown_a_eff = float(cfg.get("COOLDOWN_SEC", 3600.0)) if realized_pct < 0.0 else 0.0
+             recorded, meta_closed = self.store.record_sell_order_atomic(
+                 buy_order_id=order_id,
+                 sell_order_id=new_order["orderId"],
+@@ -923,7 +1086,7 @@
+                 sell_qty=sell_qty,
+                 db_sell_price=db_sell_price,
+                 is_sell_filled=is_sell_filled,
+                 realized_pct=realized_pct,
+-                cooldown_a_sec=float(cfg.get("COOLDOWN_SEC", 3600.0)),
++                cooldown_a_sec=cooldown_a_eff,
+                 cooldown_b_sec=resolve_engine_b_cooldown_sec(message, cfg=cfg),
+             )
+             if not recorded:
+@@ -932,6 +1095,7 @@
+             with self.state_lock:
+                 self._ws_positions.pop(orig_u, None)
+                 self._t1_vwap_5m_last_checked_ts.pop(orig_u, None)
++                self._last_eval_5m_ot.pop(orig_u, None)
+             self._push_ws_subscriptions_from_map()
+ 
+             eng_closed = str(meta_closed.get("engine", "A")).upper()
+@@ -1019,7 +1183,7 @@
+         pair_name = str(cand["pair"]).upper()
+         cfg = self.cfg
+         try:
+-            precision, step_size, min_notional, pair_q, _, price_precision, tick_size = self.gateway.pair_limits(pair_name)
++            precision, step_size, min_notional, pair_q, _, _, _ = self.gateway.pair_limits(pair_name)
+             auto_mode = bool(cfg.get("AUTO_BALANCE_MODE", True))
+             btc_allowed = bool(cfg.get("ALLOW_BTC_QUOTE_TRADING", True)) if auto_mode else (not bool(cfg.get("USDT_ONLY", True)))
+             if pair_q not in ("USDT", "BTC"):
+@@ -1032,10 +1196,6 @@
+             bid_price, ask_price = self.gateway.get_book_ticker(pair_name)
+             if bid_price <= 0.0 or ask_price <= 0.0:
+                 return False
+-            spread_pct = (ask_price - bid_price) / bid_price * 100.0
+-            if spread_pct > float(cfg["MAX_ORDERBOOK_SPREAD_PCT"]):
+-                tlog.info("%-15s Пропуск входа [%s]: широкий спред %.2f%% > %.2f%%", pair_name, engine_tag, spread_pct, cfg["MAX_ORDERBOOK_SPREAD_PCT"])
+-                return False
+ 
+             with self.order_lock:
+                 raw_free_q = self.gateway.get_free_balance(pair_q)
+@@ -1120,21 +1280,8 @@
+                 if my_amount <= 0.0:
+                     return False
+ 
+-                gap = 100.0 * (ask_price / bid_price - 1.0)
+-                if gap < GAP_THRESHOLD:
+-                    new_order, avg_rate = self.gateway.make_order(pair_name, "BUY", "MARKET", my_amount, precision, step_size)
+-                else:
+-                    tlog.info("%-15s Gap=%3.1f%% (%s/%s) Try to create limit order", pair_name, gap, ask_price, bid_price)
+-                    new_order, avg_rate = self.gateway.make_order(
+-                        pair_name,
+-                        "BUY",
+-                        "LIMIT",
+-                        my_amount,
+-                        precision,
+-                        step_size,
+-                        price_precision=price_precision,
+-                        tick_size=tick_size,
+-                    )
++                # Строгий паритет исполнения на входе с backtest: рыночный ордер (MARKET)
++                new_order, avg_rate = self.gateway.make_order(pair_name, "BUY", "MARKET", my_amount, precision, step_size)
+                 if not (new_order and "orderId" in new_order):
+                     return False
+ 
+@@ -1149,7 +1296,7 @@
+                 exec_qty_raw = float(new_order.get("executedQty", 0.0))
+                 is_immediately_filled = (new_order.get("status") == "FILLED" and exec_qty_raw > 0.0 and avg_rate > 0.0)
+                 recorded_qty = exec_qty_raw if is_immediately_filled else adjust_to_step(my_amount, step_size)
+-                init_order_price = avg_rate if avg_rate > 0.0 else (bid_price if gap >= GAP_THRESHOLD else ask_price)
++                init_order_price = avg_rate if avg_rate > 0.0 else ask_price
+                 sl_mult = float(cfg["B_SL_ATR_1H_MULT"]) if engine_tag == "B" else float(cfg["SL_ATR_1H_MULT"])
+                 init_stop = float(init_order_price - sl_mult * float(cand["atr1h"]))
+ 
+@@ -1164,6 +1311,7 @@
+                     "be_locked": False,
+                     "trail_active": False,
+                     "climax_armed": False,
++                    "last_eval_5m_ot": 0,
+                 }
+                 self.store.record_buy_order_atomic(
+                     pair=pair_name,
+@@ -1297,12 +1445,35 @@
+                 k1h["volume"], qv_usdt, k1h["taker_buy"], cfg=cfg,
+             )
+             is_liquid_b = bool(st["is_liquid_b"][-1])
+-            if not (is_liquid_a or is_liquid_b) and cfg.get("B_LIQ_RANK_MAX", None) is None:
+-                return None
+-
+             med24_1h_arr = rolling_median_1d(qv_usdt, 24, min_periods=12)
+             is_liq_a_arr = (med24_1h_arr >= min_1h_vol) | (qv_usdt >= min_1h_vol * float(cfg["MIN_1H_AWAKENING_MULT"]))
+             is_usdt_pair = str(pair).upper().endswith("USDT")
++
++            # Сохраняем полную панель *USDT пар для расчета AltBreadth_EMA50 и BOCPD (паритет с _prepare_window_dual_cache)
++            if not (is_liquid_a or is_liquid_b):
++                if not is_usdt_pair:
++                    return None
++                return {
++                    "pair": str(pair).upper(),
++                    "is_liquid_a": False,
++                    "is_liquid_b": False,
++                    "has_ema50_1h": bool(st["has_ema50_1h"][-1]),
++                    "above_ema50_1h": bool(st["above_ema50_1h"][-1]),
++                    "med_7d_1h_pre": med_7d_1h_pre,
++                    "is_oversold_a": False,
++                    "is_buyback_a": False,
++                    "is_accum_b": False,
++                    "entry_1h_open_ms": int(expected_1h_open_ms),
++                    "_1h_open_times": k1h["open_times"],
++                    "_1h_closes": k1h["closes"],
++                    "_1h_qv_usdt": qv_usdt,
++                    "_1h_has_ema50": st["has_ema50_1h"],
++                    "_1h_above_ema50": st["above_ema50_1h"],
++                    "_1h_is_liq_ab": is_liq_a_arr | st["is_liquid_b"],
++                }
+ 
+             out_rec = {
+                 "pair": str(pair).upper(),
+@@ -1527,6 +1698,7 @@
+                     [f"{c['pair']}(vr={c['vol_regime_6h']:.1f}x,tb={c['tb_share_6h']*100:.0f}%)" for c in elig_b[: max(1, free_slots_b_now)]],
+                 )
++            btc_30m_k = None
+             for cand in elig_b:
+                 p_u = cand["pair"]
+                 if p_u in blocked:
+@@ -1575,6 +1747,67 @@
+                     elif req_perp and min_fr_pct is not None:
+                         tlog.info("%-15s Пропуск входа [ENG-B]: нет актуального Funding Rate USDT-M Perp (<=9ч, fail-closed)", p_u)
+                         continue
++
++                min_ac_15m = cfg.get("B_MIN_AUTOCORR_15M", None)
++                if min_ac_15m is not None:
++                    ac_win = int(cfg.get("B_AUTOCORR_15M_WINDOW", 36))
++                    ac_15 = np.nan
++                    try:
++                        if hasattr(self.gateway, "fetch_closed_15m_autocorr"):
++                            ac_15 = self.gateway.fetch_closed_15m_autocorr(p_u, closed_1h_open_ms, window=ac_win)
++                        else:
++                            k15 = self._fetch_closed_interval_klines(p_u, "15m", 900_000, closed_1h_open_ms, limit=ac_win + 8)
++                            if k15 is not None and len(k15["closes"]) >= ac_win + 2:
++                                c15 = k15["closes"]
++                                if np.all(c15 > 0.0):
++                                    lr15 = np.diff(np.log(c15))
++                                    ac_arr = rolling_autocorr_lag1_1d(lr15, window=ac_win)
++                                    if len(ac_arr) > 0 and np.isfinite(ac_arr[-1]):
++                                        ac_15 = float(ac_arr[-1])
++                    except Exception as ac_err:
++                        mlog.debug("%-15s Skip 15m autocorr check: %s", p_u, ac_err)
++                        ac_15 = np.nan
++                    if np.isfinite(ac_15) and ac_15 < float(min_ac_15m):
++                        tlog.info("%-15s Пропуск входа [ENG-B]: низкий autocorr15m %.3f < %.3f", p_u, ac_15, float(min_ac_15m))
++                        continue
++
++                min_corr_30m = cfg.get("B_MIN_CORR_BTC_30M", None)
++                if min_corr_30m is not None:
++                    corr_win = int(cfg.get("B_CORR_BTC_30M_WINDOW", 64))
++                    corr_30 = np.nan
++                    try:
++                        if hasattr(self.gateway, "fetch_closed_30m_corr_btc"):
++                            corr_30 = self.gateway.fetch_closed_30m_corr_btc(p_u, closed_1h_open_ms, window=corr_win)
++                        else:
++                            if btc_30m_k is None:
++                                btc_30m_k = self._fetch_closed_interval_klines(
++                                    "BTCUSDT", "30m", 1_800_000, closed_1h_open_ms, limit=corr_win + 8
++                                )
++                            k30 = self._fetch_closed_interval_klines(
++                                p_u, "30m", 1_800_000, closed_1h_open_ms, limit=corr_win + 8
++                            )
++                            if (
++                                btc_30m_k is not None
++                                and k30 is not None
++                                and len(btc_30m_k["closes"]) >= corr_win + 1
++                                and len(k30["closes"]) >= corr_win + 1
++                            ):
++                                common_ot, idx_a, idx_b = np.intersect1d(
++                                    k30["open_times"], btc_30m_k["open_times"], return_indices=True
++                                )
++                                if len(common_ot) >= corr_win + 1:
++                                    ca = k30["closes"][idx_a]
++                                    cb = btc_30m_k["closes"][idx_b]
++                                    if np.all(ca > 0.0) and np.all(cb > 0.0):
++                                        lra = np.diff(np.log(ca))
++                                        lrb = np.diff(np.log(cb))
++                                        c_arr = rolling_corr_pair_1d(lra, lrb, window=corr_win)
++                                        if len(c_arr) > 0 and np.isfinite(c_arr[-1]):
++                                            corr_30 = float(c_arr[-1])
++                    except Exception as corr_err:
++                        mlog.debug("%-15s Skip 30m corr_btc check: %s", p_u, corr_err)
++                        corr_30 = np.nan
++                    if np.isfinite(corr_30) and corr_30 < float(min_corr_30m):
++                        tlog.info("%-15s Пропуск входа [ENG-B]: низкая corr_btc_30m %.3f < %.3f", p_u, corr_30, float(min_corr_30m))
++                        continue
+ 
+                 max_skew_15m = cfg.get("B_MAX_SKEW_15M", None)
+                 if max_skew_15m is not None:
+@@ -1742,6 +1975,7 @@
+                             with self.state_lock:
+                                 self._ws_positions.pop(buy_sym, None)
+                                 self._t1_vwap_5m_last_checked_ts.pop(buy_sym, None)
++                                self._last_eval_5m_ot.pop(buy_sym, None)
+                             self._push_ws_subscriptions_from_map()
+                             continue

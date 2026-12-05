@@ -1,0 +1,52 @@
+--- a/strategy_core.py
++++ b/strategy_core.py
+@@ -57,9 +57,9 @@
+     "B_CONV_MAX_RISK_PCT": 4.8,
+     "MIN_ALLOC_EQUITY_PCT": 0.05,
+     "MIN_ORDER_USDT": 6.0,
+-    "AUTO_BALANCE_MODE": True,
++    "AUTO_BALANCE_MODE": False,          # Паритет с backtest: единый портфель USDT без дробления пулов
+     "MIN_SLOT_USDT": None,
+-    "ALLOW_BTC_QUOTE_TRADING": True,
++    "ALLOW_BTC_QUOTE_TRADING": False,    # Паритет с backtest (USDT_ONLY=True по умолчанию)
+     "BTC_RESERVE_BTC": 0.0,
+     "ALLOW_CROSS_QUOTE_EXIT": False,
+     "USDT_ONLY": True,
+@@ -158,6 +158,10 @@
+     "B_REQUIRE_FUTURES_PERP": True,
+     "B_MIN_FUNDING_RATE_PCT": -0.005,
+     "B_MAX_FUNDING_RATE_PCT": 0.02,
++    "B_MIN_AUTOCORR_15M": None,
++    "B_AUTOCORR_15M_WINDOW": 36,
++    "B_MIN_CORR_BTC_30M": None,
++    "B_CORR_BTC_30M_WINDOW": 64,
+     "B_MAX_SKEW_15M": None,
+     "B_SKEW_15M_WINDOW": 36,
+     "B_BTC_EMA_PERIOD": 50,
+@@ -204,7 +208,7 @@
+     "B_MAX_HOLD_HOURS": 72.0,
+ 
+     # --- Сопровождение выходов через WebSocket @bookTicker ---
+-    "WS_EXIT_ENABLE": True,
++    "WS_EXIT_ENABLE": False,             # Паритет с backtest: оценка выходов строго на закрытии 5m-свечей
+     "WS_EXIT_THROTTLE_SEC": 0.25,
+     "WS_1H_CACHE_TTL_SEC": 180.0,
+     "WS_STATE_SAVE_INTERVAL_SEC": 5.0,
+@@ -1049,12 +1053,13 @@
+     liq_by_base = {}
+     for r in scan_results:
+         b_sym, q_sym = split_symbol(r["pair"])
+-        is_u = (q_sym == "USDT")
++        if q_sym != "USDT":
++            continue
+         m7 = float(r.get("med_7d_1h_pre", 0.0))
+         prev = liq_by_base.get(b_sym)
+-        if prev is None or (is_u and not prev[0]) or (is_u == prev[0] and m7 > prev[1]):
+-            liq_by_base[b_sym] = (is_u, m7)
+-    ranked_bases = sorted(liq_by_base.items(), key=lambda kv: (-kv[1][1], kv[0]))
++        if prev is None or m7 > prev:
++            liq_by_base[b_sym] = m7
++    ranked_bases = sorted(liq_by_base.items(), key=lambda kv: (-kv[1], kv[0]))
+     rank_by_base = {b_sym: idx_r for idx_r, (b_sym, _) in enumerate(ranked_bases, 1)}
+ 
+     active_res = [r for r in scan_results if r.get("is_liquid_a", False) or r.get("is_liquid_b", False)]
